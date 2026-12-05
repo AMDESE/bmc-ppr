@@ -31,6 +31,7 @@
 
 #include <nlohmann/json.hpp>
 #include <phosphor-logging/lg2.hpp>
+#include <sdbusplus/bus.hpp>
 
 extern "C" {
 #include <sys/stat.h>
@@ -71,6 +72,18 @@ struct RtPprEntry
 
     // Set when the entry is not sent to the CPU; reported in the status file
     std::string skipReason;
+
+    // DIMM label reported by firmware (MCA FRU text, e.g. "MB_DIMM_A7"),
+    // written by amd-bmc-ras; empty when firmware reports none
+    std::string fruText;
+};
+
+// Result field of the Unified SEL MemEvent (0x2A) for a PPR event
+enum class PprSelResult : uint8_t
+{
+    success = 0,
+    fail    = 1,
+    request = 2,
 };
 
 // Repair target: SocNum and payload words 0-3 (bank, device, chip select,
@@ -111,4 +124,11 @@ class RtPprManager
     bool pollRepairStatus(std::vector<RtPprEntry>& entries);
     void writeStatusFile(const fs::path& rtpprPath,
                          const std::vector<RtPprEntry>& entries);
+
+    // Runtime PPR done by the BMC is reported in the IPMI SEL the same way
+    // the BIOS reports the repairs it does: a Unified SEL MemEvent (0x2A)
+    // "Run time PPR request/success/fail" with the DIMM location, then a
+    // PPREvent (0x2D) "Soft PPR" with the repaired row.
+    sdbusplus::bus_t m_bus{sdbusplus::bus::new_default_system()};
+    void logPprSel(const RtPprEntry& entry, PprSelResult result);
 };
