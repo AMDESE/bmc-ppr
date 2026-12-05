@@ -5,11 +5,114 @@
 //
 // Watches RAS_WATCH_DIR for *_rtppr.json files written by amd-bmc-ras,
 // sends repair data to the CPU via APML mailbox, polls for the result,
-// writes *_rtppr_status.json, and emits a Redfish EventLog entry.
+// writes *_rtppr_status.json, and logs each repair in the IPMI SEL.
 
 #include "rt_ppr.hpp"
 
+#include <cctype>
+#include <optional>
+#include <tuple>
+#include <variant>
+
 using json = nlohmann::json;
+
+namespace
+{
+
+// Unified SEL record (IPMI Add SEL Entry, 16 bytes): record ID (2, assigned
+// by the SEL), record type 0xFB, 13 bytes of OEM data. OEM data byte 0 is
+// the GeneralInfo, bytes 1-4 are left 0 as the BIOS does.
+constexpr uint8_t unifiedSelRecordType = 0xFB;
+constexpr uint8_t memEventGeneralInfo  = 0x2A; // MemEvent
+constexpr uint8_t pprEventGeneralInfo  = 0x2D; // PPREvent
+constexpr uint8_t memEventTypePpr      = 0x00;
+constexpr uint8_t pprTimeRuntime       = 0x02;
+constexpr uint8_t pprEventSoftPpr      = 0x01;
+constexpr uint8_t unknownField         = 0xFF;
+
+using UnifiedSelData = std::array<uint8_t, 13>;
+
+struct DimmLocation
+{
+    uint8_t socket{0};
+    uint8_t channel{unknownField};
+    uint8_t slot{unknownField};
+};
+
+// DIMM label "<...>DIMM_<L><N>" (e.g. "MB_DIMM_A7"): the SEL decoder prints
+// the label as {'A','C','B','D'}[socket * 2 + slot] followed by the channel.
+std::optional<DimmLocation> parseDimmLabel(const std::string& fruText)
+{
+    const auto pos = fruText.rfind("DIMM_");
+    if (pos == std::string::npos || pos + 6 > fruText.size())
+    {
+        return std::nullopt;
+    }
+    constexpr std::string_view labels = "ACBD";
+    const auto idx = labels.find(fruText[pos + 5]);
+    if (idx == std::string_view::npos)
+    {
+        return std::nullopt;
+    }
+    unsigned channel = 0;
+    size_t   digits  = 0;
+    for (size_t i = pos + 6; i < fruText.size() &&
+                             std::isdigit(static_cast<unsigned char>(fruText[i]));
+         ++i, ++digits)
+    {
+        channel = channel * 10 + static_cast<unsigned>(fruText[i] - '0');
+    }
+    if (digits == 0 || channel > 0xF)
+    {
+        return std::nullopt;
+    }
+    return DimmLocation{static_cast<uint8_t>(idx / 2),
+                        static_cast<uint8_t>(channel),
+                        static_cast<uint8_t>(idx % 2)};
+}
+
+// Add a Unified SEL record through ipmid (NetFn Storage, Add SEL Entry), the
+// same path as a record sent by the BIOS, so it is stored in the IPMI SEL and
+// decoded into the event log like the BIOS records.
+bool addUnifiedSel(sdbusplus::bus_t& bus, const UnifiedSelData& oemData)
+{
+    constexpr uint8_t netFnStorage = 0x0A;
+    constexpr uint8_t cmdAddSel    = 0x44;
+
+    std::vector<uint8_t> record{0x00, 0x00, unifiedSelRecordType};
+    record.insert(record.end(), oemData.begin(), oemData.end());
+
+    try
+    {
+        auto method = bus.new_method_call(
+            "xyz.openbmc_project.Ipmi.Host", "/xyz/openbmc_project/Ipmi",
+            "xyz.openbmc_project.Ipmi.Server", "execute");
+        std::map<std::string, std::variant<int>> options;
+        method.append(netFnStorage, uint8_t{0}, cmdAddSel, record, options);
+
+        auto reply = bus.call(method, std::chrono::seconds(5));
+        // execute returns one struct (yyyyay): netfn, lun, cmd, completion
+        // code, response data (the new record ID)
+        std::tuple<uint8_t, uint8_t, uint8_t, uint8_t, std::vector<uint8_t>>
+            response;
+        reply.read(response);
+        const uint8_t cc = std::get<3>(response);
+        if (cc != 0)
+        {
+            lg2::error("[RtPPR] Add SEL Entry failed: cc=0x{CC}", "CC",
+                       lg2::hex, cc);
+            return false;
+        }
+    }
+    catch (const std::exception& e)
+    {
+        lg2::error("[RtPPR] Add SEL Entry failed: {ERROR}", "ERROR", e.what());
+        return false;
+    }
+    return true;
+}
+
+} // namespace
 
 RtPprManager::RtPprManager(const std::string& watchDir,
                             const std::string& configFile) :
@@ -196,8 +299,24 @@ void RtPprManager::processFile(const fs::path& rtpprPath)
         lg2::error("[RtPPR] sendRepairData failed for {FILE} â€” writing status anyway",
                    "FILE", rtpprPath.filename().string());
     }
+    else
+    {
+        for (const auto& e : toSend)
+        {
+            logPprSel(e, PprSelResult::request);
+        }
+    }
 
     pollRepairStatus(toSend);
+
+    // A repair the CPU did not confirm (send failed, or no result before the
+    // poll timeout) is reported as failed: it is not known to be done.
+    for (const auto& e : toSend)
+    {
+        logPprSel(e, (sent && e.repairResult == PPR_STATUS_REPAIR_PASS)
+                         ? PprSelResult::success
+                         : PprSelResult::fail);
+    }
 
     const auto now = std::chrono::steady_clock::now();
     for (size_t i = 0; i < toSend.size(); ++i)
@@ -293,6 +412,7 @@ bool RtPprManager::parseRtPprJson(const fs::path& path,
         e.repairEntryNum = item.value("RepairEntryNum", 0u);
         e.repairType     = item.value("RepairType",     0u);
         e.socNum         = item.value("SocNum",         0u);
+        e.fruText        = item.value("FruText",        std::string{});
 
         if (!item.contains("Payload") || !item["Payload"].is_array())
         {
@@ -451,6 +571,63 @@ bool RtPprManager::pollRepairStatus(std::vector<RtPprEntry>& entries)
     }
 
     return true;
+}
+
+void RtPprManager::logPprSel(const RtPprEntry& entry, PprSelResult result)
+{
+    DimmLocation dimm{};
+    dimm.socket = static_cast<uint8_t>(entry.socNum & 0xF);
+    if (auto loc = parseDimmLabel(entry.fruText))
+    {
+        dimm = *loc;
+    }
+    else
+    {
+        // The payload channel is the UMC channel, not the board DIMM
+        // channel; report the location as unknown rather than a wrong DIMM.
+        lg2::warning("[RtPPR] no DIMM label for soc={S} entry={E} "
+                     "(FruText '{FRU}'), SEL location unknown",
+                     "S", entry.socNum, "E", entry.repairEntryNum, "FRU",
+                     entry.fruText);
+    }
+
+    // MemEvent: [5] socket, [6] channel, [7] slot, [8] 0xFF, [9] event type
+    // PPR, [10] bits 3:2 time (run time), bits 1:0 result, [11..12] 0xFF
+    const UnifiedSelData memEvent{
+        memEventGeneralInfo, 0, 0, 0, 0, dimm.socket, dimm.channel,
+        dimm.slot, unknownField, memEventTypePpr,
+        static_cast<uint8_t>((pprTimeRuntime << 2) |
+                             static_cast<uint8_t>(result)),
+        unknownField, unknownField};
+
+    // PPREvent "DIMM Info", laid out as the BIOS reports a soft PPR:
+    // chip select, 0, bank, row (32-bit, big-endian)
+    const uint8_t  chipSelect = (entry.payload[0] >> 13) & 0x3U;
+    const uint8_t  bank       = (entry.payload[0] >> 3) & 0x1FU;
+    const uint32_t row        = entry.payload[2] |
+                                (static_cast<uint32_t>(entry.payload[3] & 0x3U)
+                                 << 16);
+    const UnifiedSelData pprEvent{
+        pprEventGeneralInfo, 0, 0, 0, 0, pprEventSoftPpr, chipSelect, 0,
+        bank, static_cast<uint8_t>(row >> 24), static_cast<uint8_t>(row >> 16),
+        static_cast<uint8_t>(row >> 8), static_cast<uint8_t>(row)};
+
+    // A SEL failure is logged and never affects the repair
+    const bool memOk = addUnifiedSel(m_bus, memEvent);
+    const bool pprOk = addUnifiedSel(m_bus, pprEvent);
+
+    lg2::info("[RtPPR] SEL run time PPR {RESULT}: soc={S} entry={E} "
+              "channel={CH} slot={SL} cs={CS} bank={B} row=0x{R} logged={OK}",
+              "RESULT",
+              result == PprSelResult::request
+                  ? "request"
+                  : (result == PprSelResult::success ? "success" : "fail"),
+              "S", entry.socNum, "E", entry.repairEntryNum, "CH",
+              static_cast<unsigned>(dimm.channel), "SL",
+              static_cast<unsigned>(dimm.slot), "CS",
+              static_cast<unsigned>(chipSelect), "B",
+              static_cast<unsigned>(bank), "R",
+              lg2::hex, row, "OK", memOk && pprOk);
 }
 
 void RtPprManager::writeStatusFile(const fs::path&              rtpprPath,

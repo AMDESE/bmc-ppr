@@ -30,6 +30,7 @@ cpp_args = [
 deps = [
   dependency('systemd'),
   dependency('phosphor-logging'),
+  dependency('sdbusplus'),
   dependency('nlohmann_json'),
   dependency('threads'),
   cpp.find_library('apml64'),
