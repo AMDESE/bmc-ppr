@@ -62,8 +62,9 @@ int childPprData::GetDimmSerialNum(uint16_t Socket, uint16_t Ch, uint16_t Chip)
     uint8_t dimmAddr;
     uint32_t dimmData;
     oob_status_t ret_oob;
+    uint16_t apmlSoc = globalBT->getDimmApmlSocNum(Socket);
 
-    bool sp8 = useSp8DimmMap(Socket);
+    bool sp8 = useSp8DimmMap(apmlSoc);
 
     if (sp8)
     {
@@ -76,7 +77,7 @@ int childPprData::GetDimmSerialNum(uint16_t Socket, uint16_t Ch, uint16_t Chip)
             dimmAddr += DIMM_SN_2DPC;
         }
 
-        dimm = (Socket * MAX_DIMM_SLOT_PER_SOC) +
+        dimm = (apmlSoc * MAX_DIMM_SLOT_PER_SOC) +
                ((Chip >= DIMM_CHIP_2DPC) ? MAX_DIMM_SLOT_SP8 : 0) + ch;
     }
     else
@@ -84,14 +85,16 @@ int childPprData::GetDimmSerialNum(uint16_t Socket, uint16_t Ch, uint16_t Chip)
 
         uint8_t ch = (uint8_t)(Ch & DIMM_SN_CH_MASK);
         dimmAddr = (uint8_t)(DIMM_ADDR_SP7[ch] + DIMM_SN_MODE_1);
-        dimm     = (Socket * MAX_DIMM_SLOT_PER_SOC) + ch;
+        dimm     = (apmlSoc * MAX_DIMM_SLOT_PER_SOC) + ch;
     }
 
     sd_journal_print(LOG_INFO,
-                     "GetDimmSerialNum [%s]: Socket %d Ch %d -> dimm %d Addr 0x%02x\n",
-                     sp8 ? "SP8" : "SP7", Socket, Ch, dimm, dimmAddr);
+                     "GetDimmSerialNum [%s]: host %d Socket %d (APML socket %d) "
+                     "Ch %d -> dimm %d Addr 0x%02x\n",
+                     sp8 ? "SP8" : "SP7", globalBT->getHostId(), Socket,
+                     apmlSoc, Ch, dimm, dimmAddr);
 
-    ret_oob = get_dimm_serial_num((uint8_t)Socket, dimmAddr, &dimmData);
+    ret_oob = get_dimm_serial_num((uint8_t)apmlSoc, dimmAddr, &dimmData);
     if (ret_oob == OOB_SUCCESS)
     {
         DimmSN0[dimm] = (uint16_t)(dimmData & DIMM_SN_LSB_MASK);
@@ -196,6 +199,16 @@ bool childPprData::setPostPackageRepairData(uint16_t repairEntryNum,
     std::vector<uint16_t>::iterator it;
     int i = 0;
     uint16_t index;
+
+    // A 2x1P host only owns its own socket, whatever the request says.
+    if ((globalBT->getHostId() > 0) && (socNum != globalBT->getHostSocNum()))
+    {
+        sd_journal_print(LOG_INFO,
+                         "setPPRData: host %d SocNum %d -> %d\n",
+                         globalBT->getHostId(), socNum,
+                         globalBT->getHostSocNum());
+        socNum = globalBT->getHostSocNum();
+    }
 
     if ((repairType & PPR_TYPE_BOOTTIME_MASK) == 0)
     {
@@ -438,10 +451,7 @@ uint32_t childPprData::startRuntimeRepair(uint16_t repairSlot)
             "startRuntimeRepair: Begin Runtime Repair for Slot = %d\n", slot);
         for (offset = 0; offset < PAYLOAD_SIZE; offset++)
         {
-            if (globalBT->getMultiHostState())
-                soc = m_pprRuntimeData[slot].socNum;
-            else
-                soc = 0;
+            soc = globalBT->getApmlSocNum(m_pprRuntimeData[slot].socNum);
             Data.payload.repair_entry_num = repairSlot;
             Data.payload.offset = offset * 2;
             Data.payload.pay_load = m_pprRuntimeData[slot].payload[offset];
@@ -507,10 +517,7 @@ uint32_t childPprData::updateRuntimeRepairStatus(uint16_t index, uint16_t slot)
         Data.ras_action_id = RAS_ACTION_ID_RUNTIME_PPR;
 
         ret_oob = OOB_MAILBOX_ERR_END;
-        if (globalBT->getMultiHostState())
-            soc = m_pprRuntimeData[index].socNum;
-        else
-            soc = 0;
+        soc = globalBT->getApmlSocNum(m_pprRuntimeData[index].socNum);
         while (retryCount > 0)
         {
             ret_oob = get_bmc_ras_action_status(soc,

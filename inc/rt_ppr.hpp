@@ -14,7 +14,6 @@
  // limitations under the License.
  */
 #pragma once
-#include <config.h>
 
 #include <iostream>
 #include <tuple> // for tuple
@@ -56,11 +55,8 @@ extern "C" {
 }
 
 #define PPR_DIR "/var/lib/amd-ppr/"
-#define BTJSON_FILE "BtPPRData.json"
-#define BTJsonFilePath "/var/lib/amd-ppr/BtPPRData.json"
 #define RTJSON_FILE "RtPPRData.json"
 #define RTJsonFilePath "/var/lib/amd-ppr/RtPPRData.json"
-#define config_file "/var/lib/amd-ppr/config.json"
 #define PPR_NODE "PprData"
 #define RUNTIME "RunTime"
 #define BOOTTIME "BootTime"
@@ -69,6 +65,8 @@ extern "C" {
 #define BT_SET_TO_HARD (3)
 
 extern void* base_addr;
+
+#include "ppr_host_config.hpp"
 
 using namespace std;
 namespace fs = std::filesystem;
@@ -210,6 +208,44 @@ class commonPPR
         return instance;
     }
 
+    void initForHost(int hostId, uint16_t socNum, const std::string& btJsonFile,
+                     const std::string& runtimeConfigFile)
+    {
+        m_hostId = hostId;
+        m_socNum = socNum;
+        m_btJsonPath = std::string(PPR_DIR) + btJsonFile;
+        m_runtimeConfigFile = runtimeConfigFile;
+    }
+
+    int getHostId() const
+    {
+        return m_hostId;
+    }
+
+    uint16_t getHostSocNum() const
+    {
+        return m_socNum;
+    }
+
+    // APML socket for runtime PPR RAS actions. A 2x1P host owns exactly
+    // one socket; host0 keeps the pre-2x1P behaviour.
+    uint16_t getApmlSocNum(uint16_t entrySocNum) const
+    {
+        if (m_hostId > 0)
+        {
+            return m_socNum;
+        }
+        return m_multiHostState ? entrySocNum : 0;
+    }
+
+    // APML socket for the DIMM serial number lookup. On a 2x1P host the
+    // payload socket is the socket as seen by that host (always 0), not
+    // the physical APML socket.
+    uint16_t getDimmApmlSocNum(uint16_t payloadSocNum) const
+    {
+        return (m_hostId > 0) ? m_socNum : payloadSocNum;
+    }
+
     uint16_t getBTindex()
     {
         return m_pprBoottimeIndex;
@@ -242,12 +278,11 @@ class commonPPR
 
     void BtJsonRead()
     {
-        char filepath[] = BTJsonFilePath;
-        if (fs::exists(filepath))
+        if (fs::exists(m_btJsonPath))
         {
             try
             {
-                std::ifstream input(PPR_DIR BTJSON_FILE);
+                std::ifstream input(m_btJsonPath);
                 cereal::JSONInputArchive archive(input);
                 archive(BtPprJsonData);
             }
@@ -301,6 +336,10 @@ class commonPPR
                 MAX_REPAIR_SLOTS);
             return;
         }
+        if (writeJson)
+        {
+            warnIfDuplicateBtAddress(payload);
+        }
         m_pprBoottimeData[m_pprBoottimeIndex].repairEntryNum = repairEntryNum;
         m_pprBoottimeData[m_pprBoottimeIndex].repairType = repairType;
         m_pprBoottimeData[m_pprBoottimeIndex].socNum = socNum;
@@ -339,16 +378,7 @@ class commonPPR
                 pprObj.payload = payload;
                 // add ppr data in vector
                 BtPprJsonData.push_back(pprObj);
-                // create json file
-                char filepath[] = BTJsonFilePath;
-                if (fs::exists(filepath))
-                {
-                    std::remove(filepath);
-                    sleep(JSON_SLEEP_TIME);
-                }
-                std::ofstream output(PPR_DIR BTJSON_FILE);
-                cereal::JSONOutputArchive oarchive(output);
-                oarchive(cereal::make_nvp(PPR_NODE, BtPprJsonData));
+                writeBtJsonFile();
             }
             catch (cereal::Exception& e)
             {
@@ -386,16 +416,8 @@ class commonPPR
             }
 
             if (update)
-            { // create json file
-                char filepath[] = BTJsonFilePath;
-                if (fs::exists(filepath))
-                {
-                    std::remove(filepath);
-                    sleep(JSON_SLEEP_TIME);
-                }
-                std::ofstream output(PPR_DIR BTJSON_FILE);
-                cereal::JSONOutputArchive oarchive(output);
-                oarchive(cereal::make_nvp(PPR_NODE, BtPprJsonData));
+            {
+                writeBtJsonFile();
             }
         }
         catch (cereal::Exception& e)
@@ -403,6 +425,49 @@ class commonPPR
             sd_journal_print(LOG_ERR,
                              "UpdateBtResult: Failed to write json file  %s \n",
                              e.what());
+        }
+    }
+
+    void writeBtJsonFile()
+    {
+        if (fs::exists(m_btJsonPath))
+        {
+            std::remove(m_btJsonPath.c_str());
+            sleep(JSON_SLEEP_TIME);
+        }
+        std::ofstream output(m_btJsonPath);
+        cereal::JSONOutputArchive oarchive(output);
+        oarchive(cereal::make_nvp(PPR_NODE, BtPprJsonData));
+    }
+
+    // BIOS matches results on the masked payload only, so two boot-time
+    // entries for the same row get each other's result.
+    void warnIfDuplicateBtAddress(const std::vector<uint16_t>& payload)
+    {
+        static const uint16_t addrMask[] = {0xFFFF, 0xFFFF, 0xFFFF, 0xE3FF};
+        if (payload.size() < std::size(addrMask))
+        {
+            return;
+        }
+        for (uint16_t i = 0; i < m_pprBoottimeIndex; i++)
+        {
+            bool same = true;
+            for (size_t k = 0; k < std::size(addrMask); k++)
+            {
+                if ((m_pprBoottimeData[i].payload[k] & addrMask[k]) !=
+                    (payload[k] & addrMask[k]))
+                {
+                    same = false;
+                    break;
+                }
+            }
+            if (same)
+            {
+                sd_journal_print(LOG_WARNING,
+                                 "setBTdata: host %d new BT entry has the same "
+                                 "address as BT entry %u (PL0 0x%x PL3 0x%x)\n",
+                                 m_hostId, i, payload[0], payload[3]);
+            }
         }
     }
 
@@ -446,7 +511,7 @@ class commonPPR
     {
         bool tmp;
 
-        std::ifstream jsonRead(config_file);
+        std::ifstream jsonRead(m_runtimeConfigFile);
         nlohmann::json data = nlohmann::json::parse(jsonRead);
 
         tmp = false;
@@ -468,7 +533,7 @@ class commonPPR
     {
         bool tmp;
 
-        std::ifstream jsonRead(config_file);
+        std::ifstream jsonRead(m_runtimeConfigFile);
         nlohmann::json data = nlohmann::json::parse(jsonRead);
 
         switch (param)
@@ -504,7 +569,7 @@ class commonPPR
                 break;
         }
 
-        std::ofstream jsonWrite(config_file);
+        std::ofstream jsonWrite(m_runtimeConfigFile);
         jsonWrite << data;
 
         jsonRead.close();
@@ -554,11 +619,15 @@ class commonPPR
     }
 
   private:
+    int m_hostId = 0;
+    uint16_t m_socNum = 0;
+    std::string m_btJsonPath = std::string(PPR_DIR) + "BtPPRData.json";
+    std::string m_runtimeConfigFile = std::string(PPR_DIR) + "config.json";
     uint16_t m_pprBoottimeIndex;
     bool m_oobPprEnable;
     bool m_RtToBt;
     bool m_BtSetToHard;
-    bool m_multiHostState;
+    bool m_multiHostState = false;
     std::array<PPR_Data, MAX_REPAIR_SLOTS> m_pprBoottimeData;
     vector<PprJsonData> BtPprJsonData;
 };
@@ -578,7 +647,10 @@ struct childPprData : sdbusplus::server::object_t<ppr_data, delete_all>
         m_currentRuntimeIndex = 0;
         m_currentRuntimeCnt = 0;
         m_rtToBtCount = 0;
-        globalBT->setMultiHostState();
+        if (globalBT->getHostId() == 0)
+        {
+            globalBT->setMultiHostState();
+        }
         globalBT->setBTindex(0);
         globalBT->readConfigFile();
         getConfigParam(OOB_PPR_ENABLE_INDEX);
