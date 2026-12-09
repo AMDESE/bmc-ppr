@@ -1,0 +1,16 @@
+[Unit]
+Description=AMD Post Package Repair manager for host %i
+After=multi-host-config.service
+ConditionPathExists=/etc/amd/hosts.d/host%i.conf
+
+[Service]
+ExecStartPre=/bin/mkdir -p /var/lib/amd-ppr
+ExecStart=/usr/bin/amd-bmc-ppr %i
+SyslogIdentifier=amd-bmc-ppr
+Type=simple
+BusName=xyz.openbmc_project.PostPackageRepair%i
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
