@@ -181,13 +181,28 @@ void BootTimePprData::ReadBootTimePprData(UINT8 entryCount)
                         BiosPprData_ptr->Payload[j];
                 }
                 sd_journal_print(LOG_INFO,
-                                 "BIOS In Data Type 0x%x Entry Num 0x%x SOC "
-                                 "0x%x Result 0x%x \n",
+                                 "BIOS In Data host %d [%d/%d] Type 0x%x Entry "
+                                 "Num 0x%x SOC 0x%x Result 0x%x PL0 0x%x PL3 "
+                                 "0x%x PL4 0x%x SN 0x%04x%04x\n",
+                                 globalBT->getHostId(), i, (int)entryCount,
                                  BiosPprData_ptr->RepairType,
                                  BiosPprData_ptr->RepairEntryNumber,
                                  BiosPprData_ptr->SocNum,
-                                 BiosPprData_ptr->RepairResult);
+                                 BiosPprData_ptr->RepairResult,
+                                 pprBoottimeDataIn[i].payload[0],
+                                 pprBoottimeDataIn[i].payload[3],
+                                 pprBoottimeDataIn[i].payload[4],
+                                 pprBoottimeDataIn[i].payload[7],
+                                 pprBoottimeDataIn[i].payload[6]);
                 index = index + PPR_BT_DATA_SIZE;
+            }
+            else
+            {
+                sd_journal_print(LOG_WARNING,
+                                 "BIOS In Data host %d [%d/%d] unexpected "
+                                 "Type 0x%x at offset %u\n",
+                                 globalBT->getHostId(), i, (int)entryCount,
+                                 type, index);
             }
         } // end of for loop
     }     // end of entry count check
@@ -256,6 +271,16 @@ UINT8 BootTimePprData::compareBiosData()
             } // end of for k
             if (match)
             {
+                sd_journal_print(LOG_INFO,
+                                 "compareBiosData: host %d BT entry %d matched "
+                                 "BIOS entry %d (PL0 0x%x PL4 0x%x SN "
+                                 "0x%04x%04x) Result 0x%x\n",
+                                 globalBT->getHostId(), i, j,
+                                 pprBoottimeDataOut[i].payload[0],
+                                 pprBoottimeDataOut[i].payload[4],
+                                 pprBoottimeDataOut[i].payload[7],
+                                 pprBoottimeDataOut[i].payload[6],
+                                 pprBoottimeDataIn[j].repairResult);
                 pprBoottimeDataOut[i].repairResult =
                     pprBoottimeDataIn[j].repairResult;
                 globalBT->UpdateBtResult(i, pprBoottimeDataIn[j].repairResult);
